@@ -128,9 +128,11 @@ phase).
    The `&VARIABLE` syntax returns the count instead of the value.
 
 2. **Transformation pipeline** (`Rule.transformArg`): each extracted value passes
-   through the rule's ordered list of transformations. Results are cached per
-   (variable, key, transformation prefix) to avoid redundant work; the `TX` variable
-   is never cached. `multiMatch` runs the operator after each transformation.
+   through the rule's ordered list of transformations. Values of 64 bytes or more
+   go through a per-phase cache keyed by (value, transformation prefix), so rules
+   sharing a value and a prefix compute it once (ADR-0061, ADR-0072). Shorter values
+   and `TX` are transformed directly. `multiMatch` runs the operator after each
+   transformation.
 
 3. **Operator evaluation**: `Rule.executeOperator(transformedValue, tx)` calls
    `Operator.Evaluate(tx, value) -> bool`. If the rule has `Negation` set, the

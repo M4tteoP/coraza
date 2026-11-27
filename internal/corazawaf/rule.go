@@ -435,7 +435,9 @@ func (r *Rule) transformMultiMatchArg(arg types.MatchData) ([]string, []error) {
 // the transformation cache. This is about usefulness, not safety: a value that is a
 // fresh string every time is still keyed correctly (see transformationKey), but its
 // entries are never read again. Counts (&VARIABLE) and ARGS_COMBINED_SIZE are a new
-// string on every lookup, and setvar keeps replacing TX values mid-phase.
+// string on every lookup, and setvar keeps replacing TX values mid-phase. Counts and
+// sizes are also always shorter than minCachedTransformationInput, so transformArg
+// would skip the cache for them anyway; they stay listed here as the reason.
 // MATCHED_VAR, MATCHED_VAR_NAME, MATCHED_VARS_NAMES and RULE also change during a
 // phase, but rules rarely transform them, so they are left in.
 func transformationCacheable(rv ruleVariableParams) bool {
@@ -449,12 +451,23 @@ func transformationCacheable(rv ruleVariableParams) bool {
 	return true
 }
 
-// transformArg runs the rule's transformations on arg through the per-phase cache.
+// minCachedTransformationInput is the shortest value whose transformations go
+// through the per-phase cache. The cache pays off for long values that many rules
+// transform the same way, such as a large form field. A short value costs about as
+// much to transform again as to look up, but its entries fill the map: on a body
+// with many fields, nearly all of the entries a phase stores. See ADR-0072.
+const minCachedTransformationInput = 64
+
+// transformArg runs the rule's transformations on arg, through the per-phase cache
+// for values of minCachedTransformationInput bytes or more.
 // Callers skip it for variables that are not transformationCacheable.
 func (r *Rule) transformArg(arg types.MatchData, cache map[transformationKey]transformationValue) (string, []error) {
 	argValue := arg.Value()
 	if len(r.transformations) == 0 {
 		return argValue, nil
+	}
+	if len(argValue) < minCachedTransformationInput {
+		return r.executeTransformations(argValue)
 	}
 
 	// NOTE: See comment on transformationKey struct to understand this hacky code

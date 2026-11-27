@@ -8,6 +8,7 @@ package coreruleset
 
 import (
 	"bufio"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"io/fs"
@@ -511,6 +512,74 @@ func BenchmarkCRSTransformationCache(b *testing.B) {
 				b.Error(err)
 			}
 		}
+	})
+
+	// The two below carry what the threshold in transformArg (ADR-0072) is about:
+	// a body with many short values, and values from a few bytes to 1.3 KB as real
+	// requests carry them (a JWT, a cookie jar, a long Referer, a JSON profile with
+	// a bio and a base64 thumbnail). They run phases 1, 2 and 5 only: the response
+	// phases add nothing to what they measure. CRS scores both (no Content-Length,
+	// a PUT, long arguments) without blocking, as crsWAF runs DetectionOnly, so
+	// every rule still runs.
+	runRequest := func(b *testing.B, method, uri, contentType string, headers [][2]string, body []byte) {
+		b.Helper()
+		b.ReportAllocs()
+		for b.Loop() {
+			tx := waf.NewTransaction()
+			tx.ProcessConnection("127.0.0.1", 8080, "127.0.0.1", 8080)
+			tx.ProcessURI(uri, method, "HTTP/1.1")
+			tx.AddRequestHeader("Host", "localhost")
+			for _, h := range headers {
+				tx.AddRequestHeader(h[0], h[1])
+			}
+			tx.AddRequestHeader("Content-Type", contentType)
+			tx.ProcessRequestHeaders()
+			if _, _, err := tx.WriteRequestBody(body); err != nil {
+				b.Error(err)
+			}
+			if _, err := tx.ProcessRequestBody(); err != nil {
+				b.Error(err)
+			}
+			tx.ProcessLogging()
+			if err := tx.Close(); err != nil {
+				b.Error(err)
+			}
+		}
+	}
+
+	// JSON_10KB_manyValues: a 10 KB JSON list of 96 records, about 670 short values.
+	var manyValues strings.Builder
+	manyValues.WriteString(`{"items":[`)
+	for i := 0; manyValues.Len() < 10*1024; i++ {
+		if i > 0 {
+			manyValues.WriteByte(',')
+		}
+		fmt.Fprintf(&manyValues, `{"id":%d,"name":"item %d","email":"user%d@example.com","tags":["red","blue"],"note":"some free text here"}`, i, i, i)
+	}
+	manyValues.WriteString(`]}`)
+	b.Run("JSON_10KB_manyValues", func(b *testing.B) {
+		runRequest(b, "POST", "/api/v1/items", "application/json", [][2]string{
+			{"User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"},
+			{"Accept", "application/json"},
+		}, []byte(manyValues.String()))
+	})
+
+	// RealisticValues: one JSON profile update with the headers a browser session sends.
+	jwt := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6IjEyMyJ9." +
+		base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"usr_42","name":"Jane Doe","email":"jane.doe@example.com","roles":["admin","editor","viewer"],"iat":1732600000,"exp":1732603600,"iss":"https://auth.example.com/realms/main","aud":["api.example.com","billing.example.com"],"scope":"openid profile email offline_access","sid":"5f1c2a9e-8d6b-4c1a-9e3f-2b7d6c5a4e3f","azp":"web-client"}`)) +
+		"." + strings.Repeat("Qk1aT3h", 49)
+	bio := strings.Repeat("I work on payments infrastructure, mostly Go and Postgres; before that, five years of SRE. ", 5)
+	thumbnail := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00 ", 50)))
+	profile := fmt.Sprintf(`{"id":"usr_42","first_name":"Jane","last_name":"Doe","email":"jane.doe@example.com","phone":"+1-555-0123","address":{"street":"123 Main Street","city":"Springfield","zip":"62701"},"bio":%q,"avatar":%q,"tags":["a","b","c","d","e","f","g","h","i","j"]}`, bio, thumbnail)
+	b.Run("RealisticValues", func(b *testing.B) {
+		runRequest(b, "PUT", "/api/v2/users/usr_42", "application/json", [][2]string{
+			{"User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"},
+			{"Accept", "application/json, text/plain, */*"},
+			{"Accept-Language", "en-US,en;q=0.9,it;q=0.8"},
+			{"Referer", "https://app.example.com/search?q=quarterly+report+2025&filters=%7B%22team%22%3A%22finance%22%2C%22year%22%3A2025%7D&page=3&utm_source=newsletter&utm_medium=email&utm_campaign=nov-2025"},
+			{"Cookie", "session=" + strings.Repeat("a8F3kL9qZx", 36) + "; _ga=GA1.2.1234567890.1732600000; theme=dark; lang=en-US; csrftoken=" + strings.Repeat("9f8e7d6c", 8)},
+			{"Authorization", "Bearer " + jwt},
+		}, []byte(profile))
 	})
 }
 
